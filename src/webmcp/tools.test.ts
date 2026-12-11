@@ -72,4 +72,57 @@ describe("minesweeperTools", () => {
     });
     expect(engine.getState()).toEqual(before);
   });
+
+  it("declares outputSchema on structured read and analysis tools only", () => {
+    const tools = minesweeperTools(new MinesweeperEngine());
+    const withOutputSchema = tools
+      .filter((tool) => tool.outputSchema !== undefined)
+      .map((tool) => tool.name);
+
+    expect(withOutputSchema).toEqual([
+      "analyze_board",
+      "get_board_state",
+      "get_game_status",
+    ]);
+
+    for (const tool of tools) {
+      expect(tool.name.length).toBeLessThanOrEqual(30);
+      expect(tool.description.length).toBeLessThanOrEqual(500);
+      if (tool.annotations) {
+        for (const value of Object.values(tool.annotations)) {
+          expect(value).toBe(true);
+        }
+      }
+      if (tool.outputSchema) {
+        expect(typeof tool.outputSchema).toBe("object");
+        expect(tool.outputSchema).not.toBeNull();
+      }
+    }
+  });
+
+  it("validates tool inputs and resolves structured errors without mutating state", async () => {
+    const engine = new MinesweeperEngine();
+    const before = structuredClone(engine.getState());
+
+    const startRes = await Promise.resolve(
+      getTool(engine, "start_new_game").execute(
+        { difficulty: "invalid" },
+        execOptions,
+      ),
+    );
+    expect(startRes).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("Invalid input for start_new_game"),
+    });
+    expect(engine.getState()).toEqual(before);
+
+    const revealRes = await Promise.resolve(
+      getTool(engine, "reveal_cell").execute({ row: -1, col: 0 }, execOptions),
+    );
+    expect(revealRes).toMatchObject({
+      ok: false,
+      error: expect.stringContaining("Invalid input for reveal_cell"),
+    });
+    expect(engine.getState()).toEqual(before);
+  });
 });
