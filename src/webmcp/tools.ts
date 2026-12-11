@@ -15,48 +15,145 @@ const StartNewGameInput = z.object({
     .min(5)
     .max(30)
     .optional()
-    .describe("Only used when difficulty is 'custom'."),
+    .describe("Board height (5–30); only used when difficulty is 'custom'."),
   cols: z
     .int()
     .min(5)
     .max(40)
     .optional()
-    .describe("Only used when difficulty is 'custom'."),
+    .describe("Board width (5–40); only used when difficulty is 'custom'."),
   mines: z
     .int()
     .min(1)
     .optional()
-    .describe("Only used when difficulty is 'custom'."),
+    .describe("Mine count; only used when difficulty is 'custom'."),
 });
 
-const RevealCellInput = z.object({
+const CellCoordInput = z.object({
   row: z.int().min(0).describe("Zero-indexed row."),
   col: z.int().min(0).describe("Zero-indexed column."),
 });
 
-const RowColInput = z.object({
-  row: z.int().min(0),
-  col: z.int().min(0),
+const EmptyInput = z.object({}).strict();
+
+const GameStatusSchema = z.enum(["idle", "playing", "won", "lost"]);
+const DifficultySchema = z.enum(["beginner", "intermediate", "expert", "custom"]);
+
+const AnalyzeBoardOutput = z.object({
+  status: GameStatusSchema,
+  summary: z.string(),
+  recommendation: z
+    .object({
+      tool: z.enum(["reveal_cell", "toggle_flag", "chord_cell"]),
+      input: z.object({
+        row: z.int().min(0),
+        col: z.int().min(0),
+      }),
+      certainty: z.enum(["certain-safe", "certain-mine", "probabilistic"]),
+      reasoning: z.string(),
+      mineProbability: z.number().min(0).max(1).optional(),
+    })
+    .nullable(),
 });
 
-const EmptyInput = z.object({}).strict();
+const PublicCellSchema = z.object({
+  row: z.int().min(0),
+  col: z.int().min(0),
+  state: z.enum([
+    "hidden",
+    "flagged",
+    "revealed-empty",
+    "revealed-number",
+    "revealed-mine",
+  ]),
+  adjacentMines: z.int().min(1).max(8).optional(),
+});
+
+const BoardStateOutput = z.object({
+  rows: z.int().min(1),
+  cols: z.int().min(1),
+  mines: z.int().min(1),
+  difficulty: DifficultySchema,
+  status: GameStatusSchema,
+  flagsPlaced: z.int().min(0),
+  minesRemaining: z.int().min(0),
+  cellsRevealed: z.int().min(0),
+  elapsedMs: z.number().min(0),
+  cells: z.array(z.array(PublicCellSchema)),
+  cursor: z.object({
+    row: z.int().min(0),
+    col: z.int().min(0),
+  }),
+});
+
+const GameStatusOutput = z.object({
+  status: GameStatusSchema,
+  rows: z.int().min(1),
+  cols: z.int().min(1),
+  mines: z.int().min(1),
+  minesRemaining: z.int().min(0),
+  cellsRevealed: z.int().min(0),
+  elapsedMs: z.number().min(0),
+  difficulty: DifficultySchema,
+});
 
 interface ToolSpec<S extends z.ZodType> {
   name: string;
   description: string;
   schema: S;
+  outputSchema?: z.ZodType;
   annotations?: WebMCP.ToolAnnotations;
-  execute(input: z.infer<S>): Promise<unknown> | unknown;
+  execute(
+    input: z.infer<S>,
+    options: WebMCP.ToolExecuteCallbackOptions,
+  ): Promise<unknown> | unknown;
+}
+
+function formatValidationError(error: z.ZodError): string {
+  return error.issues
+    .map((issue) => {
+      const path = issue.path.length > 0 ? `${issue.path.join(".")}: ` : "";
+      return `${path}${issue.message}`;
+    })
+    .join("; ");
+}
+
+function isEmptyInputSchema(schema: z.ZodType): boolean {
+  return schema === EmptyInput;
 }
 
 function defineTool<S extends z.ZodType>(spec: ToolSpec<S>): WebMCP.ModelContextTool {
-  return {
+  const validateInput = !isEmptyInputSchema(spec.schema);
+
+  const tool: WebMCP.ModelContextTool = {
     name: spec.name,
     description: spec.description,
-    annotations: spec.annotations,
     inputSchema: z.toJSONSchema(spec.schema),
-    execute: (input) => spec.execute(input as z.infer<S>),
+    execute: (input, options) => {
+      if (!validateInput) {
+        return spec.execute((input ?? {}) as z.infer<S>, options);
+      }
+      const parsed = spec.schema.safeParse(input ?? {});
+      if (!parsed.success) {
+        // Resolve a structured error payload rather than throwing: native
+        // WebMCP turns unhandled rejections into a generic OperationError.
+        return {
+          ok: false,
+          error: `Invalid input for ${spec.name}: ${formatValidationError(parsed.error)}`,
+        };
+      }
+      return spec.execute(parsed.data, options);
+    },
   };
+
+  if (spec.annotations) {
+    tool.annotations = spec.annotations;
+  }
+  if (spec.outputSchema) {
+    tool.outputSchema = z.toJSONSchema(spec.outputSchema);
+  }
+
+  return tool;
 }
 
 /**
@@ -89,9 +186,10 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "analyze_board",
       description:
-        "Analyze the current public board without changing it. Returns one deduction-backed next action when possible, otherwise the lowest-risk probabilistic reveal, using an existing action tool name and input.",
+        "Analyze the current public board without modifying it. Use before choosing a move to get one deduction-backed action or the lowest-risk probabilistic reveal.",
       annotations: { readOnlyHint: true },
       schema: EmptyInput,
+      outputSchema: AnalyzeBoardOutput,
       execute() {
         return analyzeBoard(engine.getPublicView());
       },
@@ -99,7 +197,7 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "start_new_game",
       description:
-        "Start a new Minesweeper game. Use 'beginner' (9x9, 10 mines), 'intermediate' (16x16, 40 mines), 'expert' (16x30, 99 mines), or 'custom' to supply rows, cols, and mines.",
+        "Start or reset a Minesweeper game at a preset difficulty ('beginner' 9x9/10 mines, 'intermediate' 16x16/40 mines, 'expert' 16x30/99 mines) or a custom board size.",
       schema: StartNewGameInput,
       execute(input) {
         const result = engine.newGame(input, "agent");
@@ -114,8 +212,8 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "reveal_cell",
       description:
-        "Reveal the cell at (row, col). Rows and cols are zero-indexed. Reveals cascade for empty cells. Revealing a mine ends the game. Returns the updated board and status.",
-      schema: RevealCellInput,
+        "Reveal a hidden cell. Use when deduction or a guess selects a cell to open; empty cells cascade and revealing a mine ends the game.",
+      schema: CellCoordInput,
       execute({ row, col }) {
         const result = engine.reveal(row, col, "agent");
         return {
@@ -129,8 +227,8 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "toggle_flag",
       description:
-        "Toggle a flag on the hidden cell at (row, col). Flags mark suspected mines and prevent accidental reveal. Ignored on already-revealed cells.",
-      schema: RowColInput,
+        "Toggle a mine flag on a hidden or flagged cell. Use to mark proven or suspected mines and prevent accidental reveals.",
+      schema: CellCoordInput,
       execute({ row, col }) {
         const result = engine.toggleFlag(row, col, "agent");
         return {
@@ -144,8 +242,8 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "chord_cell",
       description:
-        "Chord on a revealed numbered cell at (row, col): if exactly the cell's number of flags is placed on its neighbors, reveal all other neighbors at once. Fails (and warns) if flag count doesn't match. If any flag is wrong, you'll hit a mine.",
-      schema: RowColInput,
+        "Reveal all remaining unflagged neighbors around a revealed numbered cell whose adjacent flags match its number. Use after flagging all mines around a number.",
+      schema: CellCoordInput,
       execute({ row, col }) {
         const result = engine.chord(row, col, "agent");
         return {
@@ -159,9 +257,10 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "get_board_state",
       description:
-        "Return the full current board state as the agent sees it: cell states ('hidden', 'flagged', 'revealed-empty', 'revealed-number' with adjacentMines, or 'revealed-mine'), dimensions, mines remaining, elapsed time, and game status.",
+        "Return the full current public board grid, game status, dimensions, and counters. Use when you need cell-by-cell visibility across the entire board.",
       annotations: { readOnlyHint: true },
       schema: EmptyInput,
+      outputSchema: BoardStateOutput,
       execute() {
         return engine.getPublicView();
       },
@@ -169,9 +268,10 @@ export function minesweeperTools(engine: MinesweeperEngine): WebMCP.ModelContext
     defineTool({
       name: "get_game_status",
       description:
-        "Return a compact summary: status ('idle', 'playing', 'won', 'lost'), rows, cols, mines, minesRemaining, cellsRevealed, elapsedMs.",
+        "Return a compact summary of the current game without the cell grid. Use to check progress, remaining mines, or whether the game is won or lost.",
       annotations: { readOnlyHint: true },
       schema: EmptyInput,
+      outputSchema: GameStatusOutput,
       execute() {
         const view = engine.getPublicView();
         return {
